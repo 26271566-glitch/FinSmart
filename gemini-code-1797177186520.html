@@ -1,0 +1,734 @@
+<script id="finsmart-v31-foundation">
+/* ============================================================================
+   FINSMART V3.1 — FOUNDATION UPDATE
+   1. Safe Hook & Event Registry (стабилизация цепочек chr/anime/dshow/gloop)
+   2. AnimationSystem (физика движения, синхронизация шага, походки, камера)
+   3. WorldScaleEngine (SpatialHash, Viewport Culling, LOD NPC, масштаб x2.5-3)
+   4. StoryManager (RPG-архитектура: 12 героев, Пролог + 7 глав + Эпилог, 4 финала)
+   5. Main Screen & Glitch Logo Renderer (без прямоугольных артефактов)
+   ============================================================================ */
+(function () {
+  'use strict';
+  if (window.__FS31_LOADED) return;
+  window.__FS31_LOADED = true;
+
+  /* --------------------------------------------------------------------------
+     0. БЕЗОПАСНЫЙ РЕЕСТР СОБЫТИЙ И СОВМЕСТИМОСТИ (УТЕЧКИ ПАМЯТИ И КОНФЛИКТЫ)
+     -------------------------------------------------------------------------- */
+  const FS31 = (window.FS31 = {
+    version: '3.1.0-foundation',
+    listeners: [],
+    on(target, type, fn, opts) {
+      if (!target || !target.addEventListener) return;
+      target.addEventListener(type, fn, opts);
+      this.listeners.push({ target, type, fn, opts });
+    },
+    cleanup() {
+      while (this.listeners.length) {
+        const l = this.listeners.pop();
+        try { l.target.removeEventListener(l.type, l.fn, l.opts); } catch (e) {}
+      }
+    }
+  });
+
+  // Синхронизация мета-позиционирования игры: сюжетная RPG с открытым миром
+  const _origRender = typeof window.render === 'function' ? window.render : null;
+  if (_origRender) {
+    window.render = function () {
+      const r = _origRender.apply(this, arguments);
+      try {
+        const h2 = document.getElementById('h2');
+        if (h2 && typeof L === 'function') {
+          h2.textContent = L(
+            'Сюжетная киберпанк-RPG • Неон Кала и Долина|Сюжеттік киберпанк-RPG • Неон Қала және Алқап|Story-Driven Cyberpunk RPG • Neon Qala & Valley|ストーリー重視サイバーパンクRPG • ネオンカラと渓谷'
+          );
+        }
+        if (typeof tab !== 'undefined' && tab === 'home') {
+          FS31_MainScreen.enhanceHome();
+        }
+      } catch (e) {
+        console.error('[FS31 render hook]', e);
+      }
+      return r;
+    };
+  }
+
+  /* --------------------------------------------------------------------------
+     1. ANIMATION SYSTEM — ДВИЖЕНИЕ, ПОХОДКИ, КАМЕРА И ПАТФИНДИНГ NPC
+     -------------------------------------------------------------------------- */
+  const GAIT_PROFILES = {
+    // Индивидуальные биомеханические профили для 11 детализированных героев
+    ray:      { strideLen: 15.5, speedMul: 1.04, accel: 14.0, decel: 16.0, bobAmp: 1.15, lean: 0.04, idleRate: 2.2, label: 'уверенная разведывательная' },
+    c_kaito:  { strideLen: 17.5, speedMul: 1.16, accel: 17.0, decel: 13.0, bobAmp: 1.35, lean: 0.08, idleRate: 3.1, label: 'стремительная уличная (Векс)' },
+    c_mei:    { strideLen: 14.8, speedMul: 1.05, accel: 15.0, decel: 16.0, bobAmp: 1.45, lean: 0.03, idleRate: 2.8, label: 'ритмичная пружинящая (Мира)' },
+    c_haruto: { strideLen: 16.2, speedMul: 1.02, accel: 12.5, decel: 15.0, bobAmp: 0.90, lean: 0.02, idleRate: 1.8, label: 'атлетичная тяжёлая (Лео)' },
+    c_rin:    { strideLen: 16.8, speedMul: 1.12, accel: 16.5, decel: 15.5, bobAmp: 1.20, lean: 0.06, idleRate: 2.6, label: 'резкая курьерская (Роза)' },
+    c_takeshi:{ strideLen: 15.2, speedMul: 0.95, accel: 11.0, decel: 14.0, bobAmp: 0.70, lean: 0.01, idleRate: 1.5, label: 'размеренная деловая (Маркус)' },
+    c_kiko:   { strideLen: 14.2, speedMul: 1.08, accel: 15.5, decel: 14.5, bobAmp: 1.50, lean: 0.05, idleRate: 3.0, label: 'лёгкая скейтерская (Кико)' },
+    c_akane:  { strideLen: 15.0, speedMul: 1.00, accel: 13.5, decel: 16.5, bobAmp: 0.85, lean: 0.02, idleRate: 1.9, label: 'собранная детективная (Вера)' },
+    c_daiki:  { strideLen: 14.0, speedMul: 0.90, accel: 10.5, decel: 13.5, bobAmp: 1.05, lean: 0.00, idleRate: 1.6, label: 'неторопливая хозяйская (Дре)' },
+    c_hana:   { strideLen: 15.8, speedMul: 1.10, accel: 14.5, decel: 12.5, bobAmp: 1.30, lean: 0.05, idleRate: 2.5, label: 'скользящая роллерская (Хана)' },
+    c_yuto:   { strideLen: 14.5, speedMul: 0.98, accel: 13.0, decel: 15.0, bobAmp: 1.10, lean: 0.04, idleRate: 2.4, label: 'чуть сутулая хакерская (Кай)' },
+    citizen:  { strideLen: 14.6, speedMul: 0.94, accel: 12.0, decel: 14.0, bobAmp: 1.00, lean: 0.02, idleRate: 2.0, label: 'городская' },
+    player:   { strideLen: 15.2, speedMul: 1.05, accel: 16.0, decel: 18.0, bobAmp: 1.15, lean: 0.04, idleRate: 2.1, label: 'игрок' }
+  };
+
+  class AnimationSystem {
+    constructor() {
+      this.entities = new WeakMap();
+      this.camState = { x: 0, y: 0, vx: 0, vy: 0, init: false };
+      // Честная декларация возможностей спрайтов:
+      // 16-кадровые листы CXA (1024x64) имеют боковой профиль с зеркалированием L/R.
+      this.spriteCapabilities = {
+        cxa16: { frames: 16, width: 64, height: 64, directions: ['l', 'r'], mirroredUD: true, hasDedicatedBack: false },
+        citizen: { frames: 5, directions: ['u', 'd', 'l', 'r'], proceduralLimbs: true }
+      };
+    }
+
+    getState(ent) {
+      let st = this.entities.get(ent);
+      if (!st) {
+        const key = ent && ent.__cx ? ent.__cx : (ent && ent.isPlayer ? 'player' : 'citizen');
+        const profile = GAIT_PROFILES[key] || GAIT_PROFILES.citizen;
+        st = {
+          lastX: ent.x || 0,
+          lastY: ent.y || 0,
+          vx: 0,
+          vy: 0,
+          speed: 0,
+          distAccum: 0,     // Накопленное реальное расстояние в пикселях
+          phase: Math.random() * 16,
+          dir: ent.d || 'd',
+          dirLockTimer: 0,  // Анти-дребезг смены направления
+          idlePhase: Math.random() * Math.PI * 2,
+          stopEase: 0,      // Плавное затухание инерции при остановке
+          profile,
+          stuckTicks: 0,
+          avoidAngle: 0
+        };
+        this.entities.set(ent, st);
+      }
+      return st;
+    }
+
+    // Обновление кинематики сущности за шаг dt (сек)
+    stepEntity(ent, dt, desiredVx, desiredVy) {
+      const st = this.getState(ent);
+      const p = st.profile;
+      const safeDt = Math.min(0.08, Math.max(0.001, dt || 0.016));
+
+      // Если переданы целевые скорости — применяем плавное ускорение / торможение
+      if (typeof desiredVx === 'number' && typeof desiredVy === 'number') {
+        const hasInput = Math.hypot(desiredVx, desiredVy) > 0.01;
+        const rate = hasInput ? p.accel : p.decel;
+        const alpha = 1 - Math.exp(-rate * safeDt);
+        st.vx += (desiredVx * p.speedMul - st.vx) * alpha;
+        st.vy += (desiredVy * p.speedMul - st.vy) * alpha;
+        if (!hasInput && Math.hypot(st.vx, st.vy) < 0.35) {
+          st.vx = 0;
+          st.vy = 0;
+        }
+      } else {
+        // Пассивное измерение фактического перемещения (для внешних контроллеров NPC/игрока)
+        const dx = (ent.x || 0) - st.lastX;
+        const dy = (ent.y || 0) - st.lastY;
+        const instVx = dx / safeDt;
+        const instVy = dy / safeDt;
+        const alpha = 1 - Math.exp(-18 * safeDt);
+        st.vx += (instVx - st.vx) * alpha;
+        st.vy += (instVy - st.vy) * alpha;
+      }
+
+      const realDx = (ent.x || 0) - st.lastX;
+      const realDy = (ent.y || 0) - st.lastY;
+      const movedDist = Math.hypot(realDx, realDy);
+      st.speed = Math.hypot(st.vx, st.vy);
+
+      // Синхронизация фазы шага СТРОГО с фактическим перемещением (ноль скольжения ног)
+      if (movedDist > 0.02) {
+        st.distAccum += movedDist;
+        st.phase = (st.distAccum / p.strideLen) * 16;
+        st.stopEase = 1;
+      } else {
+        // Плавное возвращение ног в стойку ожидания при остановке
+        st.stopEase = Math.max(0, st.stopEase - safeDt * 6.5);
+        if (st.stopEase === 0) {
+          st.phase = Math.round(st.phase) % 16;
+        }
+      }
+
+      // Определение направления с гистерезисом (исключает дёрганье при диагональном движении)
+      st.dirLockTimer = Math.max(0, st.dirLockTimer - safeDt);
+      if (st.speed > 1.2 && st.dirLockTimer === 0) {
+        const ax = Math.abs(st.vx);
+        const ay = Math.abs(st.vy);
+        let nextDir = st.dir;
+        if (ax > ay * 1.18) nextDir = st.vx < 0 ? 'l' : 'r';
+        else if (ay > ax * 1.18) nextDir = st.vy < 0 ? 'u' : 'd';
+        if (nextDir !== st.dir) {
+          st.dir = nextDir;
+          ent.d = nextDir;
+          st.dirLockTimer = 0.09;
+        }
+      } else if (ent.d && st.speed <= 1.2) {
+        st.dir = ent.d;
+      }
+
+      // Дыхание / микро-покачивание в режиме ожидания (idle)
+      st.idlePhase += safeDt * p.idleRate;
+      st.lastX = ent.x || 0;
+      st.lastY = ent.y || 0;
+      return st;
+    }
+
+    // Расчёт смещения прохода NPC между зданиями с локальным обходом углов
+    steerNPCBetweenBuildings(npc, targetX, targetY, speed, dt, isBlockedFn) {
+      const st = this.getState(npc);
+      const dx = targetX - npc.x;
+      const dy = targetY - npc.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 2) {
+        this.stepEntity(npc, dt, 0, 0);
+        return true;
+      }
+
+      let baseAng = Math.atan2(dy, dx) + st.avoidAngle;
+      const stepDist = speed * st.profile.speedMul * dt;
+      let nx = npc.x + Math.cos(baseAng) * stepDist;
+      let ny = npc.y + Math.sin(baseAng) * stepDist;
+
+      if (typeof isBlockedFn === 'function' && isBlockedFn(nx, ny)) {
+        // Веерный поиск свободного коридора вдоль стен зданий
+        const probes = [0.45, -0.45, 0.9, -0.9, 1.35, -1.35, Math.PI * 0.75];
+        let found = false;
+        for (let i = 0; i < probes.length; i++) {
+          const testAng = Math.atan2(dy, dx) + probes[i];
+          const tx = npc.x + Math.cos(testAng) * Math.max(stepDist, 3);
+          const ty = npc.y + Math.sin(testAng) * Math.max(stepDist, 3);
+          if (!isBlockedFn(tx, ty)) {
+            baseAng = testAng;
+            st.avoidAngle = probes[i] * 0.65;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          st.stuckTicks++;
+          this.stepEntity(npc, dt, 0, 0);
+          return false;
+        }
+      } else {
+        st.avoidAngle *= Math.exp(-4 * dt);
+        st.stuckTicks = 0;
+      }
+
+      const vx = Math.cos(baseAng) * speed;
+      const vy = Math.sin(baseAng) * speed;
+      this.stepEntity(npc, dt, vx, vy);
+      npc.x += st.vx * dt;
+      npc.y += st.vy * dt;
+      return false;
+    }
+
+    // Плавная камера с упреждением взгляда и отсутствием микро-рывков
+    updateCamera(camObj, targetX, targetY, viewW, viewH, worldW, worldH, dt, playerEnt) {
+      if (!camObj) return;
+      const safeDt = Math.min(0.08, Math.max(0.001, dt || 0.016));
+      const pState = playerEnt ? this.getState(playerEnt) : null;
+      const lookX = pState ? Math.max(-24, Math.min(24, pState.vx * 0.22)) : 0;
+      const lookY = pState ? Math.max(-18, Math.min(18, pState.vy * 0.22)) : 0;
+
+      const goalX = Math.max(0, Math.min(Math.max(0, worldW - viewW), targetX + lookX - viewW / 2));
+      const goalY = Math.max(0, Math.min(Math.max(0, worldH - viewH), targetY + lookY - viewH / 2));
+
+      if (!this.camState.init || Math.hypot(goalX - camObj.x, goalY - camObj.y) > 260) {
+        camObj.x = goalX;
+        camObj.y = goalY;
+        this.camState.init = true;
+        return;
+      }
+      const smooth = 1 - Math.exp(-10.5 * safeDt);
+      camObj.x += (goalX - camObj.x) * smooth;
+      camObj.y += (goalY - camObj.y) * smooth;
+    }
+  }
+
+  const animSys = (window.AnimationSystem = new AnimationSystem());
+
+  // Перехват chr() с единым конвейером: 16-кадровые CXA + улучшенная походка горожан
+  if (typeof window.chr === 'function') {
+    const _prevChr = window.chr;
+    window.chr = function (c, p, d, f, pose) {
+      if (!p) return _prevChr.apply(this, arguments);
+      const st = animSys.getState(p);
+      // Синхронизируем шаг с фактическим перемещением
+      animSys.stepEntity(p, 0.016);
+
+      const moving = st.speed > 0.8 && pose !== 'sit';
+      const breathY = moving
+        ? -Math.abs(Math.sin((st.phase / 16) * Math.PI * 2)) * st.profile.bobAmp
+        : Math.sin(st.idlePhase) * 0.65;
+
+      // 1) 11 детализированных героев (16-кадровые листы 1024x64 из CXA)
+      if (p.__cx != null && typeof CXI !== 'undefined' && CXI[p.__cx]) {
+        const im = CXI[p.__cx].w;
+        if (im && im.complete && im.naturalWidth >= 1024) {
+          try {
+            const dd = ['u', 'd', 'l', 'r'].includes(st.dir) ? st.dir : 'd';
+            // Зеркалирование для левого/верхнего направления (так как лист CXA одноракурсный)
+            const mir = dd === 'l' || dd === 'u';
+            const frameIdx = moving ? Math.floor(st.phase) % 16 : 0;
+            const K = 0.98;
+
+            c.save();
+            // Динамическая тень, реагирующая на фазу шага
+            const shadowScale = moving ? 1 - Math.abs(breathY) * 0.08 : 1;
+            c.fillStyle = 'rgba(0,0,0,.38)';
+            c.beginPath();
+            c.ellipse(0, 0, 9 * shadowScale, 3 * shadowScale, 0, 0, Math.PI * 2);
+            c.fill();
+
+            const scl = Math.abs(c.getTransform().a) * K;
+            c.imageSmoothingEnabled = scl < 1.2;
+            c.translate(0, breathY);
+            if (mir) c.scale(-1, 1);
+            // Лёгкий естественный наклон корпуса при ускорении
+            if (moving) c.rotate(st.profile.lean * Math.min(1, st.speed / 45));
+
+            const w = 64 * K;
+            const h = 64 * K;
+            c.drawImage(im, frameIdx * 64, 0, 64, 64, -w / 2, -h + 4, w, h);
+            c.restore();
+            return;
+          } catch (e) {
+            // Безопасный откат к предыдущему слою при ошибке канваса
+          }
+        }
+      }
+
+      // 2) Обычные жители города — приближение плавности движений к героям CXA
+      c.save();
+      c.translate(0, breathY);
+      if (moving) {
+        c.rotate(st.profile.lean * Math.min(1, st.speed / 45) * (st.dir === 'l' ? -1 : 1));
+      }
+      const syncedFrame = moving ? (Math.floor(st.phase / 3.2) % 5) + 1 : 0;
+      const res = _prevChr.call(this, c, p, st.dir, syncedFrame, pose);
+      c.restore();
+      return res;
+    };
+  }
+
+  /* --------------------------------------------------------------------------
+     2. WORLD SCALE ENGINE — ПОДГОТОВКА К МАСШТАБИРОВАНИЮ КАРТЫ В 2.5–3 РАЗА
+     -------------------------------------------------------------------------- */
+  class SpatialHash {
+    constructor(cellSize) {
+      this.cellSize = cellSize || 128;
+      this.cells = new Map();
+    }
+    clear() {
+      this.cells.clear();
+    }
+    _key(cx, cy) {
+      return cx + ':' + cy;
+    }
+    insert(obj, x, y, w, h) {
+      const cs = this.cellSize;
+      const x0 = Math.floor(x / cs);
+      const y0 = Math.floor(y / cs);
+      const x1 = Math.floor((x + (w || 1)) / cs);
+      const y1 = Math.floor((y + (h || 1)) / cs);
+      for (let cy = y0; cy <= y1; cy++) {
+        for (let cx = x0; cx <= x1; cx++) {
+          const k = this._key(cx, cy);
+          let bucket = this.cells.get(k);
+          if (!bucket) {
+            bucket = [];
+            this.cells.set(k, bucket);
+          }
+          bucket.push(obj);
+        }
+      }
+    }
+    queryRect(x, y, w, h) {
+      const cs = this.cellSize;
+      const x0 = Math.floor(x / cs);
+      const y0 = Math.floor(y / cs);
+      const x1 = Math.floor((x + w) / cs);
+      const y1 = Math.floor((y + h) / cs);
+      const out = new Set();
+      for (let cy = y0; cy <= y1; cy++) {
+        for (let cx = x0; cx <= x1; cx++) {
+          const bucket = this.cells.get(this._key(cx, cy));
+          if (bucket) {
+            for (let i = 0; i < bucket.length; i++) out.add(bucket[i]);
+          }
+        }
+      }
+      return Array.from(out);
+    }
+  }
+
+  const WorldScaleEngine = (window.WorldScaleEngine = {
+    buildingHash: new SpatialHash(128),
+    npcHash: new SpatialHash(96),
+    buildingCache: new Map(),
+    chunkSize: 16,
+    scaleFactor: 1,
+    qualityProfiles: {
+      0: { label: 'Низкое (60 FPS)', npcFullDist: 220, npcUpdateStep: 4, particles: 0.25, shadows: false },
+      1: { label: 'Среднее',         npcFullDist: 340, npcUpdateStep: 2, particles: 0.60, shadows: true },
+      2: { label: 'Высокое',         npcFullDist: 520, npcUpdateStep: 1, particles: 1.00, shadows: true }
+    },
+
+    rebuildBuildingIndex() {
+      this.buildingHash.clear();
+      this.buildingCache.clear();
+      if (typeof BD === 'undefined' || !Array.isArray(BD)) return;
+      for (let i = 0; i < BD.length; i++) {
+        const b = BD[i];
+        const bx = (b.x || 0) * 16;
+        const by = (b.y || 0) * 16;
+        const bw = (b.w || 2) * 16;
+        const bh = (b.h || 2) * 16;
+        this.buildingHash.insert(b, bx, by, bw, bh);
+      }
+    },
+
+    // Быстрая проверка столкновения через SpatialHash вместо полного обхода BD
+    isPointBlocked(px, py) {
+      const tx = Math.floor(px / 16);
+      const ty = Math.floor(py / 16);
+      if (typeof GW !== 'undefined' && typeof GH !== 'undefined') {
+        if (tx < 1 || ty < 1 || tx >= GW - 1 || ty >= GH - 1) return true;
+      }
+      const near = this.buildingHash.queryRect(px - 16, py - 16, 32, 32);
+      for (let i = 0; i < near.length; i++) {
+        const b = near[i];
+        const bx = b.x * 16;
+        const by = b.y * 16;
+        const bw = b.w * 16;
+        const bh = b.h * 16;
+        if (px >= bx && px <= bx + bw && py >= by && py <= by + bh) {
+          // Учитываем входную дверь здания
+          if (b.door && Math.abs(tx - (b.x + b.door[0])) <= 1 && Math.abs(ty - (b.y + b.door[1])) <= 1) {
+            return false;
+          }
+          return true;
+        }
+      }
+      return false;
+    },
+
+    // Viewport culling для любого объекта мира
+    isInViewport(x, y, margin) {
+      if (typeof cam === 'undefined') return true;
+      const m = margin || 64;
+      const vw = typeof VW !== 'undefined' ? VW : 384;
+      const vh = typeof VH !== 'undefined' ? VH : 288;
+      return x >= cam.x - m && x <= cam.x + vw + m && y >= cam.y - m && y <= cam.y + vh + m;
+    },
+
+    // Определение частоты обновления NPC по дистанции до игрока (LOD AI)
+    shouldUpdateNPC(npc, playerX, playerY, tickCount) {
+      const q = (typeof ST !== 'undefined' && ST.q != null) ? Math.min(2, Math.max(0, ST.q)) : 1;
+      const prof = this.qualityProfiles[q] || this.qualityProfiles[1];
+      const dist = Math.hypot((npc.x || 0) - playerX, (npc.y || 0) - playerY);
+      if (dist <= prof.npcFullDist) return true;
+      const step = dist > prof.npcFullDist * 2 ? prof.npcUpdateStep * 2 : prof.npcUpdateStep;
+      const idNum = (npc.__lodId || (npc.__lodId = Math.floor(Math.random() * 16)));
+      return (tickCount + idNum) % step === 0;
+    },
+
+    // Подготовка к расширению карты города в 2.5–3 раза с сохранением Neon Qala и Долины
+    expandWorld(multX, multY) {
+      const sx = Math.max(1, Math.min(3, multX || 2.5));
+      const sy = Math.max(1, Math.min(3, multY || 2.5));
+      if (typeof GW === 'undefined' || typeof GH === 'undefined' || typeof TT === 'undefined') return false;
+      const oldW = GW;
+      const oldH = GH;
+      const newW = Math.round(oldW * sx);
+      const newH = Math.round(oldH * sy);
+      if (newW === oldW && newH === oldH) return true;
+
+      const offX = Math.floor((newW - oldW) / 2);
+      const offY = Math.floor((newH - oldH) / 2);
+      const nextTT = Array.from({ length: newH }, (_, y) =>
+        Array.from({ length: newW }, (_, x) => {
+          const ox = x - offX;
+          const oy = y - offY;
+          if (ox >= 0 && ox < oldW && oy >= 0 && oy < oldH) return TT[oy][ox];
+          // Новые внешние кварталы: дорожная сетка с шагом 12 тайлов и парковые зоны
+          return (x % 12 === 0 || y % 12 === 0) ? 1 : 0;
+        })
+      );
+
+      window.GW = newW;
+      window.GH = newH;
+      window.TT = nextTT;
+      if (Array.isArray(window.BD)) {
+        window.BD.forEach(b => { b.x += offX; b.y += offY; });
+      }
+      if (typeof GM !== 'undefined' && GM) {
+        GM.x = (GM.x || 0) + offX * 16;
+        GM.y = (GM.y || 0) + offY * 16;
+      }
+      if (typeof NP_CK !== 'undefined' && NP_CK && NP_CK.clear) NP_CK.clear();
+      this.scaleFactor = sx;
+      this.rebuildBuildingIndex();
+      return true;
+    }
+  });
+
+  setTimeout(() => WorldScaleEngine.rebuildBuildingIndex(), 120);
+
+  /* --------------------------------------------------------------------------
+     3. STORY MANAGER — ФУНДАМЕНТ СЮЖЕТНОЙ RPG (12 ГЕРОЕВ, 7 ГЛАВ, 4 КОНЦОВКИ)
+     -------------------------------------------------------------------------- */
+  const StoryManager = (window.StoryManager = {
+    // 12 равнозначных ключевых персонажей (без единого «избранного»)
+    cast12: [
+      { id: 'ray',       name: 'Рэй|Рэй|Ray|レイ',           arc: 'Навигатор разломов / Сбой памяти купола',      role: 'Хроникёр маршрутов' },
+      { id: 'c_kaito',   name: 'Векс|Векс|Vex|ヴェックス',   arc: 'Долг перед Синдикатом и цена свободы',       role: 'Ночной гонщик' },
+      { id: 'c_mei',     name: 'Мира|Мира|Mira|ミラ',        arc: 'Частоты подкупольного эфира',                role: 'Звукоинженер и DJ' },
+      { id: 'c_haruto',  name: 'Лео|Лео|Leo|レオ',           arc: 'Невидимая страховка периметра',              role: 'Спасатель шлюза' },
+      { id: 'c_rin',     name: 'Роза|Роза|Rosa|ロサ',        arc: 'Контрабанда семян в Долину «Жасыл Алқап»',   role: 'Курьер внешнего кольца' },
+      { id: 'c_takeshi', name: 'Маркус|Маркус|Marcus|マーカス', arc: 'Крах «МунБэг» и теневой совет инвесторов', role: 'Аналитик потоков' },
+      { id: 'c_kiko',    name: 'Кико|Кико|Kiko|キコ',        arc: 'Граффити-код на стенах старого города',       role: 'Уличный художник' },
+      { id: 'c_akane',   name: 'Вера|Вера|Vera|ヴェラ',      arc: 'Дело о фантомных двойниках NULL',            role: 'Частный детектив' },
+      { id: 'c_daiki',   name: 'Дре|Дре|Dre|ドレ',           arc: 'Ночной узел снабжения и тайный архив',      role: 'Хранитель лавки 24/7' },
+      { id: 'c_hana',    name: 'Хана|Хана|Hana|ハナ',        arc: 'Биосфера Долины и аномалия пыльцы',          role: 'Биолог купола' },
+      { id: 'c_yuto',    name: 'Кай|Кай|Kai|カイ',           arc: 'Исходный код протокола NULL',                role: 'Архитектор сетей' },
+      { id: 'architect', name: 'Айлин|Айлин|Aylin|アイリン', arc: 'Хранительница Порога между слоями города',    role: 'Смотритель обсерватории' }
+    ],
+
+    // Структура кампании: Пролог + 7 основных глав + Эпилог
+    structure: [
+      { ch: 0, code: 'PROLOGUE', title: 'Пролог: Сдвиг фазы над Неон Калой' },
+      { ch: 1, code: 'CH1',      title: 'Глава I: Десять следов протокола NULL' },
+      { ch: 2, code: 'CH2',      title: 'Глава II: Голоса за стеной Сётэнгай' },
+      { ch: 3, code: 'CH3',      title: 'Глава III: Корни Долины «Жасыл Алқап»' },
+      { ch: 4, code: 'CH4',      title: 'Глава IV: Эхо параллельных перекрёстков' },
+      { ch: 5, code: 'CH5',      title: 'Глава V: Раскол совета купола' },
+      { ch: 6, code: 'CH6',      title: 'Глава VI: Точка невозврата' },
+      { ch: 7, code: 'CH7',      title: 'Глава VII: Архитектура выбора' },
+      { ch: 8, code: 'EPILOGUE', title: 'Эпилог: Новый горизонт' }
+    ],
+
+    // 4 концовки, определяемые матрицей решений и отношений (без привязки к деньгам)
+    endings: {
+      SYNTHESIS: {
+        id: 'SYNTHESIS',
+        title: 'Концовка I: Резонанс двух миров',
+        desc: 'Купол открыт, а город Неон Кала и Долина объединили технологии и живую природу.'
+      },
+      FREE_CITY: {
+        id: 'FREE_CITY',
+        title: 'Концовка II: Свободный горизонт',
+        desc: 'Протокол NULL демонтирован, жители сами определяют судьбу районов без диктата.'
+      },
+      KEEPER_SEAL: {
+        id: 'KEEPER_SEAL',
+        title: 'Концовка III: Хранитель равновесия',
+        desc: 'Разлом стабилизирован ценой сохранения барьера между реальностями.'
+      },
+      DRIFT_ECHO: {
+        id: 'DRIFT_ECHO',
+        title: 'Концовка IV: Блуждающий сигнал',
+        desc: 'Границы между слоями города размыты — каждый герой идёт собственным путём.'
+      }
+    },
+
+    ensureState() {
+      if (typeof GM === 'undefined' || !GM) return null;
+      if (!GM.story31) {
+        // Импортируем существующий прогресс «Операция NULL» как фундамент
+        const legacyCx = GM.cx || {};
+        GM.story31 = {
+          chapter: legacyCx.fin ? 2 : (legacyCx.ch || 0),
+          flags: {},
+          choices: [],
+          worldEvents: [],
+          bonds: {},          // Отношения между персонажами: "a__b" -> -100..100
+          personalArcs: {},   // Прогресс 12 личных историй: 0..100
+          financeOptional: true,
+          ending: null
+        };
+        this.cast12.forEach(c => {
+          GM.story31.personalArcs[c.id] = legacyCx.clue && legacyCx.clue[c.id] ? 35 : 0;
+        });
+      }
+      return GM.story31;
+    },
+
+    recordChoice(choiceId, impact) {
+      const st = this.ensureState();
+      if (!st) return;
+      st.choices.push({ id: choiceId, ts: Date.now(), impact: impact || {} });
+      if (impact && impact.flags) {
+        Object.assign(st.flags, impact.flags);
+      }
+      if (impact && impact.arcs) {
+        Object.keys(impact.arcs).forEach(k => {
+          st.personalArcs[k] = Math.max(0, Math.min(100, (st.personalArcs[k] || 0) + impact.arcs[k]));
+        });
+      }
+      if (impact && impact.bond) {
+        const [a, b, delta] = impact.bond;
+        const key = [a, b].sort().join('__');
+        st.bonds[key] = Math.max(-100, Math.min(100, (st.bonds[key] || 0) + delta));
+      }
+    },
+
+    triggerAutonomousEvent(eventId, payload) {
+      const st = this.ensureState();
+      if (!st || st.worldEvents.some(e => e.id === eventId)) return false;
+      st.worldEvents.push({ id: eventId, payload: payload || {}, day: (GM && GM.d) || 1 });
+      return true;
+    },
+
+    evaluateEnding() {
+      const st = this.ensureState();
+      if (!st) return this.endings.DRIFT_ECHO;
+      const avgArc = this.cast12.reduce((s, c) => s + (st.personalArcs[c.id] || 0), 0) / this.cast12.length;
+      if (avgArc >= 70 && st.flags.valleyAlliance) return this.endings.SYNTHESIS;
+      if (st.flags.nullDismantled && avgArc >= 50) return this.endings.FREE_CITY;
+      if (st.flags.domeStabilized) return this.endings.KEEPER_SEAL;
+      return this.endings.DRIFT_ECHO;
+    }
+  });
+
+  setTimeout(() => StoryManager.ensureState(), 150);
+
+  /* --------------------------------------------------------------------------
+     4. ГЛАВНЫЙ ЭКРАН И ПИКСЕЛЬНЫЙ ГЛИТЧ-ЛОГОТИП FINSMART (БЕЗ ПРЯМОУГОЛЬНИКОВ)
+     -------------------------------------------------------------------------- */
+  const FS31_MainScreen = {
+    raf: 0,
+    letters: ['F', 'i', 'n', 'S', 'm', 'a', 'r', 't'],
+    glyphState: Array.from({ length: 8 }, (_, i) => ({
+      jx: 0, jy: 0, skew: 0, chroma: 0, sliceOff: 0, nextPulse: i * 180
+    })),
+
+    initLogo() {
+      const brand = document.querySelector('#hd .brand');
+      if (!brand) return;
+
+      // Удаляем старое H.264 видео с прямоугольным фоном, если оно было вставлено H7zq
+      const oldVid = document.getElementById('np-logo');
+      if (oldVid) oldVid.remove();
+
+      let cv = document.getElementById('fs31-logo-cv');
+      if (!cv) {
+        cv = document.createElement('canvas');
+        cv.id = 'fs31-logo-cv';
+        cv.width = 216;
+        cv.height = 44;
+        cv.style.cssText =
+          'display:block;width:162px;height:33px;image-rendering:pixelated;background:transparent;pointer-events:none;margin:-2px 0 2px -2px;';
+        const box = brand.querySelector('div') || brand;
+        box.insertBefore(cv, box.firstChild);
+      }
+
+      const h1 = document.getElementById('h1');
+      if (h1) {
+        h1.style.position = 'absolute';
+        h1.style.width = '1px';
+        h1.style.height = '1px';
+        h1.style.overflow = 'hidden';
+        h1.style.clipPath = 'inset(50%)';
+      }
+
+      cancelAnimationFrame(this.raf);
+      const ctx = cv.getContext('2d');
+      const loop = (ts) => {
+        if (!document.body.contains(cv)) return;
+        this.drawLogoFrame(ctx, cv.width, cv.height, ts);
+        this.raf = requestAnimationFrame(loop);
+      };
+      this.raf = requestAnimationFrame(loop);
+    },
+
+    drawLogoFrame(ctx, w, h, ts) {
+      ctx.clearRect(0, 0, w, h);
+      ctx.imageSmoothingEnabled = false;
+      ctx.font = '900 28px "Courier New", monospace';
+      ctx.textBaseline = 'middle';
+
+      let cursorX = 6;
+      const baseY = h / 2 + 1;
+
+      for (let i = 0; i < this.letters.length; i++) {
+        const ch = this.letters[i];
+        const st = this.glyphState[i];
+
+        if (ts >= st.nextPulse) {
+          const active = Math.random() < 0.24;
+          st.jx = active ? (Math.random() - 0.5) * 3.4 : 0;
+          st.jy = active ? (Math.random() - 0.5) * 2.2 : 0;
+          st.chroma = active ? (Math.random() < 0.5 ? -2.2 : 2.2) : 0;
+          st.sliceOff = active && Math.random() < 0.45 ? (Math.random() - 0.5) * 4.5 : 0;
+          st.nextPulse = ts + (active ? 75 + Math.random() * 110 : 420 + Math.random() * 1400);
+        }
+
+        const charW = Math.ceil(ctx.measureText(ch).width);
+        const gx = Math.round(cursorX + st.jx);
+        const gy = Math.round(baseY + st.jy);
+
+        // 1. Хроматическое смещение строго по контуру символа (никаких прямоугольников!)
+        if (Math.abs(st.chroma) > 0.1) {
+          ctx.fillStyle = 'rgba(0, 240, 255, 0.78)';
+          ctx.fillText(ch, gx - st.chroma, gy);
+          ctx.fillStyle = 'rgba(255, 42, 133, 0.78)';
+          ctx.fillText(ch, gx + st.chroma, gy);
+        }
+
+        // 2. Эффект рассинхронизации реальности: сдвиг верхней половины глифа по clip-пути символа
+        if (Math.abs(st.sliceOff) > 0.2) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(gx - 6, 0, charW + 12, h * 0.48);
+          ctx.clip();
+          ctx.fillStyle = '#fff36b';
+          ctx.fillText(ch, gx + st.sliceOff, gy);
+          ctx.restore();
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(gx - 6, h * 0.48, charW + 12, h * 0.52);
+          ctx.clip();
+          ctx.fillStyle = '#ffd000';
+          ctx.fillText(ch, gx, gy);
+          ctx.restore();
+        } else {
+          // Основной золотисто-неоновый пиксельный контур буквы
+          ctx.fillStyle = '#241400';
+          ctx.fillText(ch, gx + 1, gy + 1);
+          ctx.fillStyle = i >= 3 ? '#56e8ff' : '#ffd426';
+          ctx.fillText(ch, gx, gy);
+        }
+
+        cursorX += charW + 1;
+      }
+    },
+
+    // Очистка главного экрана от перекрывающих панораму города лишних карточек
+    enhanceHome() {
+      const app = document.getElementById('app');
+      if (!app) return;
+      // Скрываем нагромождение служебных QR/промо-карточек поверх города, сохраняя верхнюю навигацию
+      app.querySelectorAll('.qrcard').forEach(el => {
+        el.style.display = 'none';
+      });
+    }
+  };
+
+  FS31_MainScreen.initLogo();
+  FS31.on(window, 'DOMContentLoaded', () => FS31_MainScreen.initLogo());
+  FS31.on(window, 'load', () => {
+    FS31_MainScreen.initLogo();
+    WorldScaleEngine.rebuildBuildingIndex();
+  });
+})();
+</script>
